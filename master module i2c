@@ -1,0 +1,292 @@
+`timescale 1ns/1ps
+module bme280_i2c_master #(
+parameter integer CLK_DIV    = 312,
+parameter integer READ_BYTES = 8
+) (
+input  wire        clk,
+input  wire        reset,
+input  wire        start,
+input  wire        rw,
+input  wire [6:0]  dev_addr,
+input  wire [7:0]  reg_addr,
+input  wire [7:0]  write_data,
+inout  wire        sda,
+inout  wire        scl,
+output reg  [63:0] read_data,
+output wire        busy,
+output reg         done,
+output reg         ack_error,
+output wire [3:0]  state_debug
+);
+localparam [3:0] IDLE=0,START=1,SEND=2,SLAVE_ACK=3,RESTART=4,READ=5,MASTER_ACK=6,STOP=7,FINISH=8;
+localparam [2:0] ADDR_W=0,REG_A=1,WRITE_D=2,ADDR_R=3;
+reg [3:0] state;
+reg [2:0] step;
+reg [1:0] phase;
+reg [3:0] bit_count,byte_count;
+reg [7:0] tx_shift,rx_shift;
+reg [6:0] dev_l;
+reg [7:0] reg_l,data_l;
+reg rw_l;
+reg sda_low,scl_low;
+reg sda_m1,sda_m2;
+reg [15:0] div_count;
+wire tick=(div_count==CLK_DIV-1);
+assign sda=sda_low?1'b0:1'bz;
+assign scl=scl_low?1'b0:1'bz;
+assign busy=(state!=IDLE);
+assign state_debug=state;
+always @(posedge clk or posedge reset) begin
+    if(reset) begin
+        sda_m1<=1;
+        sda_m2<=1;
+    end
+    else begin
+        sda_m1<=sda;
+        sda_m2<=sda_m1;
+    end
+end
+always @(posedge clk or posedge reset) begin
+    if(reset) div_count<=0;
+    else if(state==IDLE || tick) div_count<=0;
+    else div_count<=div_count+1'b1;
+end
+always @(posedge clk or posedge reset) begin
+    if(reset) begin
+        state<=IDLE;
+        step<=ADDR_W;
+        phase<=0;
+        bit_count<=0;
+        byte_count<=0;
+        tx_shift<=0;
+        rx_shift<=0;
+        dev_l<=0;
+        reg_l<=0;
+        data_l<=0;
+        rw_l<=0;
+        read_data<=0;
+        sda_low<=0;
+        scl_low<=0;
+        done<=0;
+        ack_error<=0;
+    end
+    else begin
+        done<=0;
+        if(state==IDLE) begin
+            phase<=0;
+            bit_count<=0;
+            byte_count<=0;
+            sda_low<=0;
+            scl_low<=0;
+            if(start) begin
+                dev_l<=dev_addr;
+                reg_l<=reg_addr;
+                data_l<=write_data;
+                rw_l<=rw;
+                tx_shift<={dev_addr,1'b0};
+                rx_shift<=0;
+                read_data<=0;
+                step<=ADDR_W;
+                ack_error<=0;
+                state<=START;
+            end
+        end
+        else if(tick) begin
+            case (state)
+                START: case (phase)
+                0: begin
+                    sda_low<=0;
+                    scl_low<=0;
+                    phase<=1;
+                end
+                1: begin
+                    sda_low<=1;
+                    scl_low<=0;
+                    phase<=2;
+                end
+                2: begin
+                    scl_low<=1;
+                    phase<=3;
+                end
+                default: begin
+                    phase<=0;
+                    bit_count<=0;
+                    state<=SEND;
+                end
+            endcase
+            SEND: case (phase)
+            0: begin
+                scl_low<=1;
+                sda_low<=~tx_shift[7];
+                phase<=1;
+            end
+            1: begin
+                scl_low<=0;
+                phase<=2;
+            end
+            2: phase<=3;
+            default: begin
+                scl_low<=1;
+                tx_shift<={tx_shift[6:0],1'b0};
+                phase<=0;
+                if(bit_count==7) begin
+                    bit_count<=0;
+                    sda_low<=0;
+                    state<=SLAVE_ACK;
+                end
+                else bit_count<=bit_count+1'b1;
+            end
+        endcase
+        SLAVE_ACK: case (phase)
+        0: begin
+            scl_low<=1;
+            sda_low<=0;
+            phase<=1;
+        end
+        1: begin
+            scl_low<=0;
+            phase<=2;
+        end
+        2: begin
+            if(sda_m2) ack_error<=1;
+            phase<=3;
+        end
+        default: begin
+            scl_low<=1;
+            phase<=0;
+            if(sda_m2) state<=STOP;
+            else case (step)
+            ADDR_W: begin
+                tx_shift<=reg_l;
+                step<=REG_A;
+                state<=SEND;
+            end
+            REG_A: if(rw_l) state<=RESTART;
+            else begin
+                tx_shift<=data_l;
+                step<=WRITE_D;
+                state<=SEND;
+            end
+            WRITE_D: state<=STOP;
+            ADDR_R: begin
+                byte_count<=0;
+                bit_count<=0;
+                rx_shift<=0;
+                state<=READ;
+            end
+            default: begin
+                ack_error<=1;
+                state<=STOP;
+            end
+        endcase
+    end
+endcase
+RESTART: case (phase)
+0: begin
+    scl_low<=1;
+    sda_low<=0;
+    phase<=1;
+end
+1: begin
+    scl_low<=0;
+    phase<=2;
+end
+2: begin
+    sda_low<=1;
+    phase<=3;
+end
+default: begin
+    scl_low<=1;
+    tx_shift<={dev_l,1'b1};
+    step<=ADDR_R;
+    bit_count<=0;
+    phase<=0;
+    state<=SEND;
+end
+endcase
+READ: case (phase)
+0: begin
+    scl_low<=1;
+    sda_low<=0;
+    phase<=1;
+end
+1: begin
+    scl_low<=0;
+    phase<=2;
+end
+2: begin
+    rx_shift<={rx_shift[6:0],sda_m2};
+    phase<=3;
+end
+default: begin
+    scl_low<=1;
+    phase<=0;
+    if(bit_count==7) begin
+        bit_count<=0;
+        read_data<={read_data[55:0],rx_shift};
+        state<=MASTER_ACK;
+    end
+    else bit_count<=bit_count+1'b1;
+end
+endcase
+MASTER_ACK: case (phase)
+0: begin
+    scl_low<=1;
+    sda_low<=(byte_count<(READ_BYTES-1));
+    phase<=1;
+end
+1: begin
+    scl_low<=0;
+    phase<=2;
+end
+2: phase<=3;
+default: begin
+    scl_low<=1;
+    sda_low<=0;
+    phase<=0;
+    if(byte_count==(READ_BYTES-1)) state<=STOP;
+    else begin
+        byte_count<=byte_count+1'b1;
+        bit_count<=0;
+        rx_shift<=0;
+        state<=READ;
+    end
+end
+endcase
+STOP: case (phase)
+0: begin
+    scl_low<=1;
+    sda_low<=1;
+    phase<=1;
+end
+1: begin
+    scl_low<=0;
+    sda_low<=1;
+    phase<=2;
+end
+2: begin
+    scl_low<=0;
+    sda_low<=0;
+    phase<=3;
+end
+default: begin
+    phase<=0;
+    state<=FINISH;
+end
+endcase
+FINISH: begin
+    sda_low<=0;
+    scl_low<=0;
+    done<=1;
+    state<=IDLE;
+end
+default: begin
+    ack_error<=1;
+    state<=STOP;
+    phase<=0;
+end
+endcase
+end
+end
+end
+endmodule
