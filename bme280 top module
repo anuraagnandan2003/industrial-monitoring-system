@@ -1,0 +1,365 @@
+`timescale 1ns / 1ps
+module bme280_top (
+    input  wire clk,
+    input  wire reset,
+    input  wire btn_start,
+    inout  wire sda,
+    inout  wire scl
+);
+    reg master_start,master_rw;
+    reg [7:0] master_reg_addr,master_write_data;
+    wire [63:0] master_read_data;
+    wire master_busy,master_done,master_ack_error;
+    wire [3:0] master_state;
+    reg b1,b2,bprev,start_request,clear_request;
+    wire button_pulse=b2&~bprev;
+    always @(posedge clk or posedge reset) begin
+    if(reset) begin
+        b1<=0;
+        b2<=0;
+        bprev<=0;
+    end
+    else begin
+        b1<=btn_start;
+        b2<=b1;
+        bprev<=b2;
+    end
+end
+    always @(posedge clk or posedge reset) begin
+    if (reset) begin
+        start_request <= 1'b0;
+    end
+    else begin
+        if (clear_request) begin
+            start_request <= 1'b0;
+        end
+
+        // A new BTN0 edge has priority over clearing an old request.
+        if (button_pulse) begin
+            start_request <= 1'b1;
+        end
+    end
+end
+    (* keep="true" *) reg [19:0] raw_temperature,raw_pressure;
+    (* keep="true" *) reg [15:0] raw_humidity;
+    reg [7:0] chip_id;
+    reg [63:0] cal0,cal1,cal2,cal3,cal4;
+    wire [15:0] dT1={cal0[55:48],cal0[63:56]};
+    wire signed [15:0] dT2={cal0[39:32],cal0[47:40]},dT3={cal0[23:16],cal0[31:24]};
+    wire [15:0] dP1={cal0[7:0],cal0[15:8]};
+    wire signed [15:0] dP2={cal1[55:48],cal1[63:56]},dP3={cal1[39:32],cal1[47:40]},dP4={cal1[23:16],cal1[31:24]},dP5={cal1[7:0],cal1[15:8]};
+    wire signed [15:0] dP6={cal2[55:48],cal2[63:56]},dP7={cal2[39:32],cal2[47:40]},dP8={cal2[23:16],cal2[31:24]},dP9={cal2[7:0],cal2[15:8]};
+    wire [7:0] dH1=cal3[55:48],dH3=cal4[47:40];
+    wire signed [15:0] dH2={cal4[55:48],cal4[63:56]};
+    wire signed [11:0] h4x={cal4[39:32],cal4[27:24]},h5x={cal4[23:16],cal4[31:28]};
+    wire signed [15:0] dH4={{4{h4x[11]}},h4x},dH5={{4{h5x[11]}},h5x};
+    wire signed [7:0] dH6=cal4[15:8];
+    reg comp_start;
+    wire comp_busy,comp_done,comp_error;
+    (* keep="true" *) wire signed [31:0] temperature_centi_c;
+    (* keep="true" *) wire [31:0] pressure_pa,humidity_centi_percent;
+    bme280_compensation compensation_inst (
+        .clk                    (clk),
+        .reset                  (reset),
+        .start                  (comp_start),
+        .raw_temperature        (raw_temperature),
+        .raw_pressure           (raw_pressure),
+        .raw_humidity           (raw_humidity),
+        .dig_T1                 (dT1),
+        .dig_T2                 (dT2),
+        .dig_T3                 (dT3),
+        .dig_P1                 (dP1),
+        .dig_P2                 (dP2),
+        .dig_P3                 (dP3),
+        .dig_P4                 (dP4),
+        .dig_P5                 (dP5),
+        .dig_P6                 (dP6),
+        .dig_P7                 (dP7),
+        .dig_P8                 (dP8),
+        .dig_P9                 (dP9),
+        .dig_H1                 (dH1),
+        .dig_H2                 (dH2),
+        .dig_H3                 (dH3),
+        .dig_H4                 (dH4),
+        .dig_H5                 (dH5),
+        .dig_H6                 (dH6),
+        .temperature_centi_c    (temperature_centi_c),
+        .pressure_pa            (pressure_pa),
+        .humidity_centi_percent (humidity_centi_percent),
+        .busy                   (comp_busy),
+        .done                   (comp_done),
+        .error                  (comp_error)
+);
+    bme280_i2c_master #(
+        .CLK_DIV    (312),
+        .READ_BYTES (8)
+) i2c_master_inst (
+        .clk         (clk),
+        .reset       (reset),
+        .start       (master_start),
+        .rw          (master_rw),
+        .dev_addr    (7'h76),
+        .reg_addr    (master_reg_addr),
+        .write_data  (master_write_data),
+        .sda         (sda),
+        .scl         (scl),
+        .read_data   (master_read_data),
+        .busy        (master_busy),
+        .done        (master_done),
+        .ack_error   (master_ack_error),
+        .state_debug (master_state)
+);
+    localparam [5:0] PW=0,RID=1,WID=2,CID=3,RC0=4,WC0=5,RC1=6,WC1=7,RC2=8,WC2=9,RC3=10,WC3=11,RC4=12,WC4=13,READY=14,WH=15,WWH=16,WM=17,WWM=18,CWAIT=19,RR=20,WRR=21,AR=22,SC=23,WC=24,COMP=25,ER=63;
+    reg [5:0] cs;
+    reg [21:0] delay_count;
+    reg initialized,measurement_done,sensor_error,chip_id_error;
+    (* keep="true" *) reg measurement_toggle;
+    always @(posedge clk or posedge reset) begin
+    if(reset) begin
+        cs<=PW;
+        master_start<=0;
+        master_rw<=0;
+        master_reg_addr<=0;
+        master_write_data<=0;
+        comp_start<=0;
+        clear_request<=0;
+        chip_id<=0;
+        cal0<=0;
+        cal1<=0;
+        cal2<=0;
+        cal3<=0;
+        cal4<=0;
+        raw_temperature<=0;
+        raw_pressure<=0;
+        raw_humidity<=0;
+        delay_count<=0;
+        initialized<=0;
+        measurement_done<=0;
+        sensor_error<=0;
+        chip_id_error<=0;
+        measurement_toggle<=0;
+    end
+    else begin
+        master_start<=0;
+        comp_start<=0;
+        clear_request<=0;
+        case (cs)
+            PW: begin
+                initialized<=0;
+                measurement_done<=0;
+                sensor_error<=0;
+                chip_id_error<=0;
+                if(delay_count<2500000)delay_count<=delay_count+1'b1;
+                else begin
+                    delay_count<=0;
+                    cs<=RID;
+                end
+            end
+            RID: if(!master_busy) begin
+                master_reg_addr<=8'hD0;
+                master_rw<=1;
+                master_start<=1;
+                cs<=WID;
+            end
+            WID: if(master_done) if(master_ack_error)begin
+                sensor_error<=1;
+                cs<=ER;
+            end
+            else begin
+                chip_id<=master_read_data[63:56];
+                cs<=CID;
+            end
+            CID: if(chip_id==8'h60)cs<=RC0;
+            else begin
+                chip_id_error<=1;
+                sensor_error<=1;
+                cs<=ER;
+            end
+            RC0: if(!master_busy)begin
+                master_reg_addr<=8'h88;
+                master_rw<=1;
+                master_start<=1;
+                cs<=WC0;
+            end
+            WC0: if(master_done)if(master_ack_error)begin
+                sensor_error<=1;
+                cs<=ER;
+            end
+            else begin
+                cal0<=master_read_data;
+                cs<=RC1;
+            end
+            RC1: if(!master_busy)begin
+                master_reg_addr<=8'h90;
+                master_rw<=1;
+                master_start<=1;
+                cs<=WC1;
+            end
+            WC1: if(master_done)if(master_ack_error)begin
+                sensor_error<=1;
+                cs<=ER;
+            end
+            else begin
+                cal1<=master_read_data;
+                cs<=RC2;
+            end
+            RC2: if(!master_busy)begin
+                master_reg_addr<=8'h98;
+                master_rw<=1;
+                master_start<=1;
+                cs<=WC2;
+            end
+            WC2: if(master_done)if(master_ack_error)begin
+                sensor_error<=1;
+                cs<=ER;
+            end
+            else begin
+                cal2<=master_read_data;
+                cs<=RC3;
+            end
+            RC3: if(!master_busy)begin
+                master_reg_addr<=8'hA0;
+                master_rw<=1;
+                master_start<=1;
+                cs<=WC3;
+            end
+            WC3: if(master_done)if(master_ack_error)begin
+                sensor_error<=1;
+                cs<=ER;
+            end
+            else begin
+                cal3<=master_read_data;
+                cs<=RC4;
+            end
+            RC4: if(!master_busy)begin
+                master_reg_addr<=8'hE1;
+                master_rw<=1;
+                master_start<=1;
+                cs<=WC4;
+            end
+            WC4: if(master_done)if(master_ack_error)begin
+                sensor_error<=1;
+                cs<=ER;
+            end
+            else begin
+                cal4<=master_read_data;
+                initialized<=1;
+                cs<=READY;
+            end
+            READY: begin
+                measurement_done<=0;
+                if(start_request)begin
+                    clear_request<=1;
+                    cs<=WH;
+                end
+            end
+            WH: if(!master_busy)begin
+                master_reg_addr<=8'hF2;
+                master_write_data<=8'h01;
+                master_rw<=0;
+                master_start<=1;
+                cs<=WWH;
+            end
+            WWH: if(master_done)if(master_ack_error)begin
+                sensor_error<=1;
+                cs<=ER;
+            end
+            else cs<=WM;
+            WM: if(!master_busy)begin
+                master_reg_addr<=8'hF4;
+                master_write_data<=8'h25;
+                master_rw<=0;
+                master_start<=1;
+                cs<=WWM;
+            end
+            WWM: if(master_done)if(master_ack_error)begin
+                sensor_error<=1;
+                cs<=ER;
+            end
+            else begin
+                delay_count<=0;
+                cs<=CWAIT;
+            end
+            CWAIT: if(delay_count<1250000)delay_count<=delay_count+1'b1;
+            else begin
+                delay_count<=0;
+                cs<=RR;
+            end
+            RR: if(!master_busy)begin
+                master_reg_addr<=8'hF7;
+                master_rw<=1;
+                master_start<=1;
+                cs<=WRR;
+            end
+            WRR: if(master_done)if(master_ack_error)begin
+                sensor_error<=1;
+                cs<=ER;
+            end
+            else cs<=AR;
+            AR: begin
+                raw_pressure<={master_read_data[63:56],master_read_data[55:48],master_read_data[47:44]};
+                raw_temperature<={master_read_data[39:32],master_read_data[31:24],master_read_data[23:20]};
+                raw_humidity<={master_read_data[15:8],master_read_data[7:0]};
+                cs<=SC;
+            end
+            SC: if(!comp_busy)begin
+                comp_start<=1;
+                cs<=WC;
+            end
+            WC: if(comp_done)if(comp_error)begin
+                sensor_error<=1;
+                cs<=ER;
+            end
+            else begin
+                measurement_done<=1;
+                measurement_toggle<=~measurement_toggle;
+                cs<=COMP;
+            end
+            COMP: begin
+                measurement_done<=1;
+                if(start_request)begin
+                    clear_request<=1;
+                    measurement_done<=0;
+                    sensor_error<=0;
+                    cs<=WH;
+                end
+            end
+            ER: begin
+                sensor_error<=1;
+                measurement_done<=0;
+                if(start_request)begin
+                    clear_request<=1;
+                    delay_count<=0;
+                    initialized<=0;
+                    sensor_error<=0;
+                    chip_id_error<=0;
+                    cs<=PW;
+                end
+            end
+            default: cs<=PW;
+        endcase
+    end
+end
+    (* keep = "true" *)
+    wire [15:0] sensor_debug;
+
+    assign sensor_debug = {
+        cs,                 // [15:10] Main controller state
+        master_state,       // [9:6]   I2C master state
+        initialized,        // [5]
+        measurement_done,   // [4]
+        sensor_error,       // [3]
+        chip_id_error,      // [2]
+        start_request,      // [1] Latched BTN0 request
+        b2                  // [0] Synchronized BTN0 level
+    };
+
+    ila_0 ila_inst (
+        .clk    (clk),
+        .probe0 (temperature_centi_c),
+        .probe1 (pressure_pa),
+        .probe2 (humidity_centi_percent),
+        .probe3 (sensor_debug)
+    );
+
+endmodule
