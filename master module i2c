@@ -1,292 +1,608 @@
-`timescale 1ns/1ps
+`timescale 1ns / 1ps
+
 module bme280_i2c_master #(
-parameter integer CLK_DIV    = 312,
-parameter integer READ_BYTES = 8
-) (
-input  wire        clk,
-input  wire        reset,
-input  wire        start,
-input  wire        rw,
-input  wire [6:0]  dev_addr,
-input  wire [7:0]  reg_addr,
-input  wire [7:0]  write_data,
-inout  wire        sda,
-inout  wire        scl,
-output reg  [63:0] read_data,
-output wire        busy,
-output reg         done,
-output reg         ack_error,
-output wire [3:0]  state_debug
+    parameter integer CLK_DIV    = 312,
+    parameter integer READ_BYTES = 8
+)(
+    input  wire        clk,
+    input  wire        reset,
+
+    input  wire        start,
+    input  wire        rw,
+    input  wire [6:0]  dev_addr,
+    input  wire [7:0]  reg_addr,
+    input  wire [7:0]  write_data,
+
+    inout  wire        sda,
+    inout  wire        scl,
+
+    output reg  [63:0] read_data,
+    output wire        busy,
+    output reg         done,
+    output reg         ack_error,
+
+    output wire [3:0]  state_debug
 );
-localparam [3:0] IDLE=0,START=1,SEND=2,SLAVE_ACK=3,RESTART=4,READ=5,MASTER_ACK=6,STOP=7,FINISH=8;
-localparam [2:0] ADDR_W=0,REG_A=1,WRITE_D=2,ADDR_R=3;
-reg [3:0] state;
-reg [2:0] step;
-reg [1:0] phase;
-reg [3:0] bit_count,byte_count;
-reg [7:0] tx_shift,rx_shift;
-reg [6:0] dev_l;
-reg [7:0] reg_l,data_l;
-reg rw_l;
-reg sda_low,scl_low;
-reg sda_m1,sda_m2;
-reg [15:0] div_count;
-wire tick=(div_count==CLK_DIV-1);
-assign sda=sda_low?1'b0:1'bz;
-assign scl=scl_low?1'b0:1'bz;
-assign busy=(state!=IDLE);
-assign state_debug=state;
-always @(posedge clk or posedge reset) begin
-    if(reset) begin
-        sda_m1<=1;
-        sda_m2<=1;
+
+    //============================================================
+    // I2C states
+    //============================================================
+
+    localparam [3:0]
+        ST_IDLE       = 4'd0,
+        ST_START      = 4'd1,
+        ST_SEND       = 4'd2,
+        ST_SLAVE_ACK  = 4'd3,
+        ST_RESTART    = 4'd4,
+        ST_READ       = 4'd5,
+        ST_MASTER_ACK = 4'd6,
+        ST_STOP       = 4'd7,
+        ST_FINISH     = 4'd8;
+
+    //============================================================
+    // Transaction steps
+    //============================================================
+
+    localparam [2:0]
+        STEP_ADDR_WRITE = 3'd0,
+        STEP_REGISTER   = 3'd1,
+        STEP_WRITE_DATA = 3'd2,
+        STEP_ADDR_READ  = 3'd3;
+
+    reg [3:0] state;
+    reg [2:0] transaction_step;
+
+    assign busy        = (state != ST_IDLE);
+    assign state_debug = state;
+
+    //============================================================
+    // Open-drain SDA and SCL
+    //
+    // 1 = drive line low
+    // 0 = release line
+    //============================================================
+
+    reg sda_drive_low;
+    reg scl_drive_low;
+
+    assign sda = sda_drive_low ? 1'b0 : 1'bz;
+    assign scl = scl_drive_low ? 1'b0 : 1'bz;
+
+    //============================================================
+    // Synchronize SDA input
+    //============================================================
+
+    reg sda_sync_1;
+    reg sda_sync_2;
+
+    always @(posedge clk or posedge reset) begin
+        if (reset) begin
+            sda_sync_1 <= 1'b1;
+            sda_sync_2 <= 1'b1;
+        end
+        else begin
+            sda_sync_1 <= sda;
+            sda_sync_2 <= sda_sync_1;
+        end
     end
-    else begin
-        sda_m1<=sda;
-        sda_m2<=sda_m1;
+
+    //============================================================
+    // Clock divider
+    //
+    // 125 MHz / (312 x 4) = approximately 100 kHz
+    //============================================================
+
+    reg [15:0] divider_counter;
+
+    wire divider_tick;
+
+    assign divider_tick = (divider_counter == CLK_DIV - 1);
+
+    always @(posedge clk or posedge reset) begin
+        if (reset) begin
+            divider_counter <= 16'd0;
+        end
+        else if (state == ST_IDLE) begin
+            divider_counter <= 16'd0;
+        end
+        else if (divider_tick) begin
+            divider_counter <= 16'd0;
+        end
+        else begin
+            divider_counter <= divider_counter + 1'b1;
+        end
     end
-end
-always @(posedge clk or posedge reset) begin
-    if(reset) div_count<=0;
-    else if(state==IDLE || tick) div_count<=0;
-    else div_count<=div_count+1'b1;
-end
-always @(posedge clk or posedge reset) begin
-    if(reset) begin
-        state<=IDLE;
-        step<=ADDR_W;
-        phase<=0;
-        bit_count<=0;
-        byte_count<=0;
-        tx_shift<=0;
-        rx_shift<=0;
-        dev_l<=0;
-        reg_l<=0;
-        data_l<=0;
-        rw_l<=0;
-        read_data<=0;
-        sda_low<=0;
-        scl_low<=0;
-        done<=0;
-        ack_error<=0;
-    end
-    else begin
-        done<=0;
-        if(state==IDLE) begin
-            phase<=0;
-            bit_count<=0;
-            byte_count<=0;
-            sda_low<=0;
-            scl_low<=0;
-            if(start) begin
-                dev_l<=dev_addr;
-                reg_l<=reg_addr;
-                data_l<=write_data;
-                rw_l<=rw;
-                tx_shift<={dev_addr,1'b0};
-                rx_shift<=0;
-                read_data<=0;
-                step<=ADDR_W;
-                ack_error<=0;
-                state<=START;
+
+    //============================================================
+    // Internal transaction registers
+    //============================================================
+
+    reg [1:0] phase;
+    reg [3:0] bit_count;
+    reg [3:0] byte_count;
+
+    reg [7:0] tx_shift;
+    reg [7:0] rx_shift;
+
+    reg [6:0] dev_addr_latched;
+    reg [7:0] reg_addr_latched;
+    reg [7:0] write_data_latched;
+    reg       rw_latched;
+
+    //============================================================
+    // Main I2C state machine
+    //============================================================
+
+    always @(posedge clk or posedge reset) begin
+        if (reset) begin
+            state              <= ST_IDLE;
+            transaction_step   <= STEP_ADDR_WRITE;
+
+            phase              <= 2'd0;
+            bit_count          <= 4'd0;
+            byte_count         <= 4'd0;
+
+            tx_shift           <= 8'h00;
+            rx_shift           <= 8'h00;
+
+            dev_addr_latched   <= 7'h00;
+            reg_addr_latched   <= 8'h00;
+            write_data_latched <= 8'h00;
+            rw_latched         <= 1'b0;
+
+            read_data          <= 64'h0000000000000000;
+
+            sda_drive_low      <= 1'b0;
+            scl_drive_low      <= 1'b0;
+
+            done               <= 1'b0;
+            ack_error          <= 1'b0;
+        end
+        else begin
+            // Default completion signal.
+            done <= 1'b0;
+
+            //====================================================
+            // Idle and transaction acceptance
+            //====================================================
+
+            if (state == ST_IDLE) begin
+                phase         <= 2'd0;
+                bit_count     <= 4'd0;
+                byte_count    <= 4'd0;
+
+                sda_drive_low <= 1'b0;
+                scl_drive_low <= 1'b0;
+
+                if (start) begin
+                    dev_addr_latched   <= dev_addr;
+                    reg_addr_latched   <= reg_addr;
+                    write_data_latched <= write_data;
+                    rw_latched         <= rw;
+
+                    // Begin every transaction with address + write.
+                    tx_shift <= {
+                        dev_addr,
+                        1'b0
+                    };
+
+                    rx_shift  <= 8'h00;
+                    read_data <= 64'h0000000000000000;
+
+                    transaction_step <= STEP_ADDR_WRITE;
+                    ack_error        <= 1'b0;
+
+                    state <= ST_START;
+                end
+            end
+
+            //====================================================
+            // Advance I2C controller on divider tick
+            //====================================================
+
+            else if (divider_tick) begin
+                case (state)
+
+                    //================================================
+                    // START condition
+                    //
+                    // SDA falls while SCL is high.
+                    //================================================
+
+                    ST_START: begin
+                        case (phase)
+
+                            2'd0: begin
+                                sda_drive_low <= 1'b0;
+                                scl_drive_low <= 1'b0;
+                                phase         <= 2'd1;
+                            end
+
+                            2'd1: begin
+                                sda_drive_low <= 1'b1;
+                                scl_drive_low <= 1'b0;
+                                phase         <= 2'd2;
+                            end
+
+                            2'd2: begin
+                                scl_drive_low <= 1'b1;
+                                phase         <= 2'd3;
+                            end
+
+                            default: begin
+                                phase     <= 2'd0;
+                                bit_count <= 4'd0;
+                                state     <= ST_SEND;
+                            end
+
+                        endcase
+                    end
+
+                    //================================================
+                    // Send one byte, MSB first
+                    //================================================
+
+                    ST_SEND: begin
+                        case (phase)
+
+                            // Place data on SDA while SCL is low.
+                            2'd0: begin
+                                scl_drive_low <= 1'b1;
+
+                                if (tx_shift[7] == 1'b0) begin
+                                    sda_drive_low <= 1'b1;
+                                end
+                                else begin
+                                    sda_drive_low <= 1'b0;
+                                end
+
+                                phase <= 2'd1;
+                            end
+
+                            // Raise SCL.
+                            2'd1: begin
+                                scl_drive_low <= 1'b0;
+                                phase         <= 2'd2;
+                            end
+
+                            // Hold SDA stable while SCL is high.
+                            2'd2: begin
+                                phase <= 2'd3;
+                            end
+
+                            // Lower SCL and advance.
+                            default: begin
+                                scl_drive_low <= 1'b1;
+
+                                tx_shift <= {
+                                    tx_shift[6:0],
+                                    1'b0
+                                };
+
+                                phase <= 2'd0;
+
+                                if (bit_count == 4'd7) begin
+                                    bit_count     <= 4'd0;
+                                    sda_drive_low <= 1'b0;
+                                    state         <= ST_SLAVE_ACK;
+                                end
+                                else begin
+                                    bit_count <= bit_count + 1'b1;
+                                end
+                            end
+
+                        endcase
+                    end
+
+                    //================================================
+                    // Receive slave ACK
+                    //
+                    // ACK  = SDA low
+                    // NACK = SDA high
+                    //================================================
+
+                    ST_SLAVE_ACK: begin
+                        case (phase)
+
+                            // Release SDA while SCL is low.
+                            2'd0: begin
+                                scl_drive_low <= 1'b1;
+                                sda_drive_low <= 1'b0;
+                                phase         <= 2'd1;
+                            end
+
+                            // Raise SCL.
+                            2'd1: begin
+                                scl_drive_low <= 1'b0;
+                                phase         <= 2'd2;
+                            end
+
+                            // Sample the ACK.
+                            2'd2: begin
+                                if (sda_sync_2 == 1'b1) begin
+                                    ack_error <= 1'b1;
+                                end
+
+                                phase <= 2'd3;
+                            end
+
+                            // Lower SCL and select the next operation.
+                            default: begin
+                                scl_drive_low <= 1'b1;
+                                phase         <= 2'd0;
+
+                                if (sda_sync_2 == 1'b1) begin
+                                    state <= ST_STOP;
+                                end
+                                else begin
+                                    case (transaction_step)
+
+                                        STEP_ADDR_WRITE: begin
+                                            tx_shift <= reg_addr_latched;
+
+                                            transaction_step <=
+                                                STEP_REGISTER;
+
+                                            state <= ST_SEND;
+                                        end
+
+                                        STEP_REGISTER: begin
+                                            if (rw_latched) begin
+                                                state <= ST_RESTART;
+                                            end
+                                            else begin
+                                                tx_shift <=
+                                                    write_data_latched;
+
+                                                transaction_step <=
+                                                    STEP_WRITE_DATA;
+
+                                                state <= ST_SEND;
+                                            end
+                                        end
+
+                                        STEP_WRITE_DATA: begin
+                                            state <= ST_STOP;
+                                        end
+
+                                        STEP_ADDR_READ: begin
+                                            byte_count <= 4'd0;
+                                            bit_count  <= 4'd0;
+                                            rx_shift   <= 8'h00;
+
+                                            state <= ST_READ;
+                                        end
+
+                                        default: begin
+                                            state <= ST_STOP;
+                                        end
+
+                                    endcase
+                                end
+                            end
+
+                        endcase
+                    end
+
+                    //================================================
+                    // Repeated START for read transaction
+                    //================================================
+
+                    ST_RESTART: begin
+                        case (phase)
+
+                            // Release SDA while SCL is low.
+                            2'd0: begin
+                                scl_drive_low <= 1'b1;
+                                sda_drive_low <= 1'b0;
+                                phase         <= 2'd1;
+                            end
+
+                            // Raise SCL.
+                            2'd1: begin
+                                scl_drive_low <= 1'b0;
+                                phase         <= 2'd2;
+                            end
+
+                            // Pull SDA low while SCL is high.
+                            2'd2: begin
+                                sda_drive_low <= 1'b1;
+                                phase         <= 2'd3;
+                            end
+
+                            // Lower SCL and prepare address + read.
+                            default: begin
+                                scl_drive_low <= 1'b1;
+
+                                tx_shift <= {
+                                    dev_addr_latched,
+                                    1'b1
+                                };
+
+                                transaction_step <= STEP_ADDR_READ;
+
+                                bit_count <= 4'd0;
+                                phase     <= 2'd0;
+                                state     <= ST_SEND;
+                            end
+
+                        endcase
+                    end
+
+                    //================================================
+                    // Receive one byte, MSB first
+                    //================================================
+
+                    ST_READ: begin
+                        case (phase)
+
+                            // Release SDA while SCL is low.
+                            2'd0: begin
+                                scl_drive_low <= 1'b1;
+                                sda_drive_low <= 1'b0;
+                                phase         <= 2'd1;
+                            end
+
+                            // Raise SCL.
+                            2'd1: begin
+                                scl_drive_low <= 1'b0;
+                                phase         <= 2'd2;
+                            end
+
+                            // Sample SDA while SCL is high.
+                            2'd2: begin
+                                rx_shift <= {
+                                    rx_shift[6:0],
+                                    sda_sync_2
+                                };
+
+                                phase <= 2'd3;
+                            end
+
+                            // Lower SCL and store the complete byte.
+                            default: begin
+                                scl_drive_low <= 1'b1;
+                                phase         <= 2'd0;
+
+                                if (bit_count == 4'd7) begin
+                                    bit_count <= 4'd0;
+
+                                    // rx_shift already contains all
+                                    // eight received bits.
+                                    read_data <= {
+                                        read_data[55:0],
+                                        rx_shift
+                                    };
+
+                                    state <= ST_MASTER_ACK;
+                                end
+                                else begin
+                                    bit_count <= bit_count + 1'b1;
+                                end
+                            end
+
+                        endcase
+                    end
+
+                    //================================================
+                    // Send ACK or NACK after receiving a byte
+                    //
+                    // ACK after bytes 1 through 7.
+                    // NACK after byte 8.
+                    //================================================
+
+                    ST_MASTER_ACK: begin
+                        case (phase)
+
+                            // Select ACK/NACK while SCL is low.
+                            2'd0: begin
+                                scl_drive_low <= 1'b1;
+
+                                if (byte_count < READ_BYTES - 1) begin
+                                    // ACK: drive SDA low.
+                                    sda_drive_low <= 1'b1;
+                                end
+                                else begin
+                                    // NACK: release SDA.
+                                    sda_drive_low <= 1'b0;
+                                end
+
+                                phase <= 2'd1;
+                            end
+
+                            // Raise SCL.
+                            2'd1: begin
+                                scl_drive_low <= 1'b0;
+                                phase         <= 2'd2;
+                            end
+
+                            // Hold ACK/NACK stable.
+                            2'd2: begin
+                                phase <= 2'd3;
+                            end
+
+                            // Lower SCL and continue or stop.
+                            default: begin
+                                scl_drive_low <= 1'b1;
+                                sda_drive_low <= 1'b0;
+                                phase         <= 2'd0;
+
+                                if (byte_count == READ_BYTES - 1) begin
+                                    state <= ST_STOP;
+                                end
+                                else begin
+                                    byte_count <= byte_count + 1'b1;
+                                    bit_count  <= 4'd0;
+                                    rx_shift   <= 8'h00;
+
+                                    state <= ST_READ;
+                                end
+                            end
+
+                        endcase
+                    end
+
+                    //================================================
+                    // STOP condition
+                    //
+                    // SDA rises while SCL is high.
+                    //================================================
+
+                    ST_STOP: begin
+                        case (phase)
+
+                            // Drive SDA and SCL low.
+                            2'd0: begin
+                                scl_drive_low <= 1'b1;
+                                sda_drive_low <= 1'b1;
+                                phase         <= 2'd1;
+                            end
+
+                            // Raise SCL while SDA remains low.
+                            2'd1: begin
+                                scl_drive_low <= 1'b0;
+                                sda_drive_low <= 1'b1;
+                                phase         <= 2'd2;
+                            end
+
+                            // Release SDA while SCL is high.
+                            2'd2: begin
+                                scl_drive_low <= 1'b0;
+                                sda_drive_low <= 1'b0;
+                                phase         <= 2'd3;
+                            end
+
+                            default: begin
+                                phase <= 2'd0;
+                                state <= ST_FINISH;
+                            end
+
+                        endcase
+                    end
+
+                    //================================================
+                    // Generate one-clock completion pulse
+                    //================================================
+
+                    ST_FINISH: begin
+                        sda_drive_low <= 1'b0;
+                        scl_drive_low <= 1'b0;
+
+                        done  <= 1'b1;
+                        state <= ST_IDLE;
+                    end
+
+                    default: begin
+                        sda_drive_low <= 1'b0;
+                        scl_drive_low <= 1'b0;
+
+                        ack_error <= 1'b1;
+                        state     <= ST_STOP;
+                    end
+
+                endcase
             end
         end
-        else if(tick) begin
-            case (state)
-                START: case (phase)
-                0: begin
-                    sda_low<=0;
-                    scl_low<=0;
-                    phase<=1;
-                end
-                1: begin
-                    sda_low<=1;
-                    scl_low<=0;
-                    phase<=2;
-                end
-                2: begin
-                    scl_low<=1;
-                    phase<=3;
-                end
-                default: begin
-                    phase<=0;
-                    bit_count<=0;
-                    state<=SEND;
-                end
-            endcase
-            SEND: case (phase)
-            0: begin
-                scl_low<=1;
-                sda_low<=~tx_shift[7];
-                phase<=1;
-            end
-            1: begin
-                scl_low<=0;
-                phase<=2;
-            end
-            2: phase<=3;
-            default: begin
-                scl_low<=1;
-                tx_shift<={tx_shift[6:0],1'b0};
-                phase<=0;
-                if(bit_count==7) begin
-                    bit_count<=0;
-                    sda_low<=0;
-                    state<=SLAVE_ACK;
-                end
-                else bit_count<=bit_count+1'b1;
-            end
-        endcase
-        SLAVE_ACK: case (phase)
-        0: begin
-            scl_low<=1;
-            sda_low<=0;
-            phase<=1;
-        end
-        1: begin
-            scl_low<=0;
-            phase<=2;
-        end
-        2: begin
-            if(sda_m2) ack_error<=1;
-            phase<=3;
-        end
-        default: begin
-            scl_low<=1;
-            phase<=0;
-            if(sda_m2) state<=STOP;
-            else case (step)
-            ADDR_W: begin
-                tx_shift<=reg_l;
-                step<=REG_A;
-                state<=SEND;
-            end
-            REG_A: if(rw_l) state<=RESTART;
-            else begin
-                tx_shift<=data_l;
-                step<=WRITE_D;
-                state<=SEND;
-            end
-            WRITE_D: state<=STOP;
-            ADDR_R: begin
-                byte_count<=0;
-                bit_count<=0;
-                rx_shift<=0;
-                state<=READ;
-            end
-            default: begin
-                ack_error<=1;
-                state<=STOP;
-            end
-        endcase
     end
-endcase
-RESTART: case (phase)
-0: begin
-    scl_low<=1;
-    sda_low<=0;
-    phase<=1;
-end
-1: begin
-    scl_low<=0;
-    phase<=2;
-end
-2: begin
-    sda_low<=1;
-    phase<=3;
-end
-default: begin
-    scl_low<=1;
-    tx_shift<={dev_l,1'b1};
-    step<=ADDR_R;
-    bit_count<=0;
-    phase<=0;
-    state<=SEND;
-end
-endcase
-READ: case (phase)
-0: begin
-    scl_low<=1;
-    sda_low<=0;
-    phase<=1;
-end
-1: begin
-    scl_low<=0;
-    phase<=2;
-end
-2: begin
-    rx_shift<={rx_shift[6:0],sda_m2};
-    phase<=3;
-end
-default: begin
-    scl_low<=1;
-    phase<=0;
-    if(bit_count==7) begin
-        bit_count<=0;
-        read_data<={read_data[55:0],rx_shift};
-        state<=MASTER_ACK;
-    end
-    else bit_count<=bit_count+1'b1;
-end
-endcase
-MASTER_ACK: case (phase)
-0: begin
-    scl_low<=1;
-    sda_low<=(byte_count<(READ_BYTES-1));
-    phase<=1;
-end
-1: begin
-    scl_low<=0;
-    phase<=2;
-end
-2: phase<=3;
-default: begin
-    scl_low<=1;
-    sda_low<=0;
-    phase<=0;
-    if(byte_count==(READ_BYTES-1)) state<=STOP;
-    else begin
-        byte_count<=byte_count+1'b1;
-        bit_count<=0;
-        rx_shift<=0;
-        state<=READ;
-    end
-end
-endcase
-STOP: case (phase)
-0: begin
-    scl_low<=1;
-    sda_low<=1;
-    phase<=1;
-end
-1: begin
-    scl_low<=0;
-    sda_low<=1;
-    phase<=2;
-end
-2: begin
-    scl_low<=0;
-    sda_low<=0;
-    phase<=3;
-end
-default: begin
-    phase<=0;
-    state<=FINISH;
-end
-endcase
-FINISH: begin
-    sda_low<=0;
-    scl_low<=0;
-    done<=1;
-    state<=IDLE;
-end
-default: begin
-    ack_error<=1;
-    state<=STOP;
-    phase<=0;
-end
-endcase
-end
-end
-end
+
 endmodule
