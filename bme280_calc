@@ -1,0 +1,99 @@
+`timescale 1ns / 1ps
+
+//============================================================
+// bme280_calc
+//
+// Wrapper around bme280_compensation. It decodes the five raw
+// calibration blocks read by the top module into the Bosch
+// coefficients, so the top only needs one instance.
+//
+//   c0 = regs 0x88..0x8F   c1 = regs 0x90..0x97
+//   c2 = regs 0x98..0x9F   c3 = regs 0xA0..0xA7
+//   c4 = regs 0xE1..0xE8   (first register in bits [63:56])
+//
+// Outputs:
+//   temperature_centi_c    = degC  x 100  (2508  = 25.08 degC)
+//   pressure_pa            = Pa           (100653 = 1006.53 hPa)
+//   humidity_centi_percent = %RH   x 100  (2204  = 22.04 %RH)
+//============================================================
+
+module bme280_calc (
+    input  wire        clk,
+    input  wire        reset,
+    input  wire        start,
+
+    input  wire [63:0] c0,
+    input  wire [63:0] c1,
+    input  wire [63:0] c2,
+    input  wire [63:0] c3,
+    input  wire [63:0] c4,
+
+    input  wire [19:0] raw_t,
+    input  wire [19:0] raw_p,
+    input  wire [15:0] raw_h,
+
+    output wire signed [31:0] temperature_centi_c,
+    output wire        [31:0] pressure_pa,
+    output wire        [31:0] humidity_centi_percent,
+
+    output wire        busy,
+    output wire        done,
+    output wire        error
+);
+
+    // Temperature
+    wire [15:0]        T1 = {c0[55:48], c0[63:56]};
+    wire signed [15:0] T2 = {c0[39:32], c0[47:40]};
+    wire signed [15:0] T3 = {c0[23:16], c0[31:24]};
+
+    // Pressure
+    wire [15:0]        P1 = {c0[7:0],   c0[15:8]};
+    wire signed [15:0] P2 = {c1[55:48], c1[63:56]};
+    wire signed [15:0] P3 = {c1[39:32], c1[47:40]};
+    wire signed [15:0] P4 = {c1[23:16], c1[31:24]};
+    wire signed [15:0] P5 = {c1[7:0],   c1[15:8]};
+    wire signed [15:0] P6 = {c2[55:48], c2[63:56]};
+    wire signed [15:0] P7 = {c2[39:32], c2[47:40]};
+    wire signed [15:0] P8 = {c2[23:16], c2[31:24]};
+    wire signed [15:0] P9 = {c2[7:0],   c2[15:8]};
+
+    // Humidity
+    wire [7:0]         H1  = c3[55:48];
+    wire signed [15:0] H2  = {c4[55:48], c4[63:56]};
+    wire [7:0]         H3  = c4[47:40];
+    wire signed [11:0] H4x = {c4[39:32], c4[27:24]};
+    wire signed [11:0] H5x = {c4[23:16], c4[31:28]};
+    wire signed [15:0] H4  = {{4{H4x[11]}}, H4x};
+    wire signed [15:0] H5  = {{4{H5x[11]}}, H5x};
+    wire signed [7:0]  H6  = c4[15:8];
+
+    bme280_compensation #(
+        .STEP_CYCLES (4)
+    ) u_comp (
+        .clk                    (clk),
+        .reset                  (reset),
+        .start                  (start),
+
+        .raw_temperature        (raw_t),
+        .raw_pressure           (raw_p),
+        .raw_humidity           (raw_h),
+
+        .dig_T1 (T1), .dig_T2 (T2), .dig_T3 (T3),
+
+        .dig_P1 (P1), .dig_P2 (P2), .dig_P3 (P3),
+        .dig_P4 (P4), .dig_P5 (P5), .dig_P6 (P6),
+        .dig_P7 (P7), .dig_P8 (P8), .dig_P9 (P9),
+
+        .dig_H1 (H1), .dig_H2 (H2), .dig_H3 (H3),
+        .dig_H4 (H4), .dig_H5 (H5), .dig_H6 (H6),
+
+        .temperature_centi_c    (temperature_centi_c),
+        .pressure_pa            (pressure_pa),
+        .humidity_centi_percent (humidity_centi_percent),
+
+        .busy                   (busy),
+        .done                   (done),
+        .error                  (error)
+    );
+
+endmodule
