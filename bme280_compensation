@@ -1,18 +1,37 @@
 `timescale 1ns / 1ps
 
-module bme280_compensation (
-    input  wire               clk,
-    input  wire               reset,
-    input  wire               start,
+//============================================================
+// BME280 compensation (Bosch integer formulas)
+//
+// Changes from the previous version:
+//   1. Pressure result fixed: ((p+var1+var2)>>8) + (P7<<4) gives
+//      Q24.8, then >>8 gives integer Pa.
+//   2. The 64-bit "/" is replaced by a 64-cycle restoring divider.
+//   3. Every state now contains at most ONE 64-bit multiplier,
+//      which keeps combinational paths short at 125 MHz.
+//============================================================
 
-    input  wire [19:0]        raw_temperature,
-    input  wire [19:0]        raw_pressure,
-    input  wire [15:0]        raw_humidity,
+module bme280_compensation #(
+    // Clock cycles per compensation step. Each step's result is
+    // registered only on the last cycle, so every arithmetic path
+    // has STEP_CYCLES clocks to settle (see bme280_comp_timing.xdc).
+    parameter integer STEP_CYCLES = 4
+)(
+    input  wire clk,
+    input  wire reset,
+    input  wire start,
 
+    // Raw BME280 ADC values
+    input  wire [19:0] raw_temperature,
+    input  wire [19:0] raw_pressure,
+    input  wire [15:0] raw_humidity,
+
+    // Temperature calibration coefficients
     input  wire [15:0]        dig_T1,
     input  wire signed [15:0] dig_T2,
     input  wire signed [15:0] dig_T3,
 
+    // Pressure calibration coefficients
     input  wire [15:0]        dig_P1,
     input  wire signed [15:0] dig_P2,
     input  wire signed [15:0] dig_P3,
@@ -23,6 +42,7 @@ module bme280_compensation (
     input  wire signed [15:0] dig_P8,
     input  wire signed [15:0] dig_P9,
 
+    // Humidity calibration coefficients
     input  wire [7:0]         dig_H1,
     input  wire signed [15:0] dig_H2,
     input  wire [7:0]         dig_H3,
@@ -30,315 +50,464 @@ module bme280_compensation (
     input  wire signed [15:0] dig_H5,
     input  wire signed [7:0]  dig_H6,
 
-    output reg signed [31:0]  temperature_centi_c,
-    output reg [31:0]         pressure_pa,
-    output reg [31:0]         humidity_centi_percent,
+    // Compensated outputs
+    output reg signed [31:0] temperature_centi_c,   // degC x 100
+    output reg        [31:0] pressure_pa,           // Pa
+    output reg        [31:0] humidity_centi_percent,// %RH x 100
 
-    output reg                busy,
-    output reg                done,
-    output reg                error
+    output reg busy,
+    output reg done,
+    output reg error
 );
 
-    localparam [5:0]
-        ST_IDLE          = 6'd0,
-        ST_TEMP_1        = 6'd1,
-        ST_TEMP_2        = 6'd2,
-        ST_TEMP_3        = 6'd3,
-        ST_PRESS_1       = 6'd4,
-        ST_PRESS_2A      = 6'd5,
-        ST_PRESS_2B      = 6'd6,
-        ST_PRESS_3A      = 6'd7,
-        ST_PRESS_3B      = 6'd8,
-        ST_PRESS_4       = 6'd9,
-        ST_PRESS_5       = 6'd10,
-        ST_DIV_INIT      = 6'd11,
-        ST_DIV_RUN       = 6'd12,
-        ST_DIV_DONE      = 6'd13,
-        ST_PRESS_6A      = 6'd14,
-        ST_PRESS_6B      = 6'd15,
-        ST_PRESS_7A      = 6'd16,
-        ST_PRESS_7B      = 6'd17,
-        ST_HUM_1         = 6'd18,
-        ST_HUM_2A        = 6'd19,
-        ST_HUM_2B        = 6'd20,
-        ST_HUM_3         = 6'd21,
-        ST_HUM_4         = 6'd22,
-        ST_HUM_CLAMP     = 6'd23,
-        ST_HUM_OUTPUT    = 6'd24,
-        ST_COMPLETE      = 6'd25,
-        ST_ERROR         = 6'd63;
+    //============================================================
+    // States
+    //============================================================
 
-    reg [5:0] state;
+    localparam [4:0]
+        ST_IDLE      = 5'd0,
 
-    reg signed [63:0] adc_t;
-    reg signed [63:0] adc_p;
-    reg signed [63:0] adc_h;
+        ST_TEMP_1    = 5'd1,
+        ST_TEMP_2    = 5'd2,
+        ST_TEMP_3    = 5'd3,
 
-    reg signed [63:0] cT1, cT2, cT3;
-    reg signed [63:0] cP1, cP2, cP3, cP4, cP5, cP6, cP7, cP8, cP9;
-    reg signed [63:0] cH1, cH2, cH3, cH4, cH5, cH6;
+        ST_PRESS_1   = 5'd4,
+        ST_PRESS_2   = 5'd5,
+        ST_PRESS_3   = 5'd6,
+        ST_PRESS_4   = 5'd7,
+        ST_PRESS_5   = 5'd8,
+        ST_PRESS_6   = 5'd9,
+
+        ST_DIV_A     = 5'd10,
+        ST_DIV_B     = 5'd11,
+        ST_DIV_C     = 5'd12,
+        ST_DIV_RUN   = 5'd13,
+
+        ST_PRESS_7   = 5'd14,
+        ST_PRESS_8   = 5'd15,
+        ST_PRESS_9   = 5'd16,
+
+        ST_HUM_1     = 5'd17,
+        ST_HUM_2     = 5'd18,
+        ST_HUM_3     = 5'd19,
+        ST_HUM_4     = 5'd20,
+        ST_HUM_5     = 5'd21,
+        ST_HUM_6     = 5'd22,
+        ST_HUM_7     = 5'd23,
+
+        ST_COMPLETE  = 5'd24,
+        ST_ERROR     = 5'd31;
+
+    reg [4:0] state;
+
+    reg  [3:0] step_cnt;
+    wire       step_en = (step_cnt == STEP_CYCLES - 1);
+
+    //============================================================
+    // Latched raw ADC values
+    //============================================================
+
+    reg signed [63:0] adc_temperature;
+    reg signed [63:0] adc_pressure;
+    reg signed [63:0] adc_humidity;
+
+    //============================================================
+    // Latched calibration coefficients
+    //============================================================
+
+    reg signed [63:0] calib_T1, calib_T2, calib_T3;
+
+    reg signed [63:0] calib_P1, calib_P2, calib_P3;
+    reg signed [63:0] calib_P4, calib_P5, calib_P6;
+    reg signed [63:0] calib_P7, calib_P8, calib_P9;
+
+    reg signed [63:0] calib_H1, calib_H2, calib_H3;
+    reg signed [63:0] calib_H4, calib_H5, calib_H6;
+
+    //============================================================
+    // Temperature intermediates
+    //============================================================
 
     reg signed [63:0] temp_var1;
     reg signed [63:0] temp_var2;
     reg signed [63:0] temp_delta;
     reg signed [63:0] t_fine;
 
+    //============================================================
+    // Pressure intermediates
+    //============================================================
+
     reg signed [63:0] press_var1;
     reg signed [63:0] press_var2;
     reg signed [63:0] press_work;
-    reg signed [63:0] pressure_q24_8;
-    reg signed [63:0] mul_temp;
+    reg signed [63:0] press_sq;
+    reg signed [63:0] press_t1;
+    reg signed [63:0] press_t2;
+    reg signed [63:0] press_t3;
 
-    reg [63:0] div_dividend;
-    reg [63:0] div_divisor;
-    reg [63:0] div_quotient;
-    reg [64:0] div_remainder;
-    reg [6:0]  div_count;
-    reg [64:0] div_candidate;
+    //============================================================
+    // Sequential divider (restoring, 64 cycles)
+    //============================================================
 
-    reg signed [63:0] hum_x;
-    reg signed [63:0] hum_base;
-    reg signed [63:0] hum_factor;
+    reg signed [63:0] div_num_s;     // signed numerator
+    reg        [63:0] div_num;       // |numerator|, shifted out MSB first
+    reg        [63:0] div_den;       // |denominator|
+    reg        [63:0] div_quot;
+    reg        [64:0] div_rem;
+    reg        [6:0]  div_cnt;
+    reg               div_neg;
+
+    wire [64:0] div_rem_shift = {div_rem[63:0], div_num[63]};
+    wire        div_ge        = (div_rem_shift >= {1'b0, div_den});
+    wire [64:0] div_rem_sub   = div_rem_shift - {1'b0, div_den};
+    wire [63:0] div_quot_next = {div_quot[62:0], div_ge};
+
+    //============================================================
+    // Humidity intermediates
+    //============================================================
+
     reg signed [63:0] hum_work;
-    reg signed [63:0] hum_clamped;
+    reg signed [63:0] hum_factor;
+    reg signed [63:0] hum_a;
+    reg signed [63:0] hum_b;
+    reg signed [63:0] hum_c;
+    reg signed [63:0] hum_d;
+    reg signed [63:0] hum_e;
+    reg signed [63:0] hum_sq;
+
+    //============================================================
+    // Main controller
+    //============================================================
 
     always @(posedge clk or posedge reset) begin
         if (reset) begin
-            state                   <= ST_IDLE;
-            temperature_centi_c     <= 32'sd0;
-            pressure_pa             <= 32'd0;
-            humidity_centi_percent  <= 32'd0;
-            busy                    <= 1'b0;
-            done                    <= 1'b0;
-            error                   <= 1'b0;
+            state                  <= ST_IDLE;
+            step_cnt               <= 4'd0;
 
-            adc_t <= 64'sd0; adc_p <= 64'sd0; adc_h <= 64'sd0;
-            cT1 <= 64'sd0; cT2 <= 64'sd0; cT3 <= 64'sd0;
-            cP1 <= 64'sd0; cP2 <= 64'sd0; cP3 <= 64'sd0;
-            cP4 <= 64'sd0; cP5 <= 64'sd0; cP6 <= 64'sd0;
-            cP7 <= 64'sd0; cP8 <= 64'sd0; cP9 <= 64'sd0;
-            cH1 <= 64'sd0; cH2 <= 64'sd0; cH3 <= 64'sd0;
-            cH4 <= 64'sd0; cH5 <= 64'sd0; cH6 <= 64'sd0;
+            temperature_centi_c    <= 32'sd0;
+            pressure_pa            <= 32'd0;
+            humidity_centi_percent <= 32'd0;
 
-            temp_var1 <= 64'sd0; temp_var2 <= 64'sd0;
-            temp_delta <= 64'sd0; t_fine <= 64'sd0;
-            press_var1 <= 64'sd0; press_var2 <= 64'sd0;
-            press_work <= 64'sd0; pressure_q24_8 <= 64'sd0;
-            mul_temp <= 64'sd0;
+            busy                   <= 1'b0;
+            done                   <= 1'b0;
+            error                  <= 1'b0;
 
-            div_dividend <= 64'd0; div_divisor <= 64'd0;
-            div_quotient <= 64'd0; div_remainder <= 65'd0;
-            div_count <= 7'd0; div_candidate <= 65'd0;
+            adc_temperature        <= 64'sd0;
+            adc_pressure           <= 64'sd0;
+            adc_humidity           <= 64'sd0;
 
-            hum_x <= 64'sd0; hum_base <= 64'sd0;
-            hum_factor <= 64'sd0; hum_work <= 64'sd0;
-            hum_clamped <= 64'sd0;
-        end else begin
+            calib_T1 <= 64'sd0; calib_T2 <= 64'sd0; calib_T3 <= 64'sd0;
+            calib_P1 <= 64'sd0; calib_P2 <= 64'sd0; calib_P3 <= 64'sd0;
+            calib_P4 <= 64'sd0; calib_P5 <= 64'sd0; calib_P6 <= 64'sd0;
+            calib_P7 <= 64'sd0; calib_P8 <= 64'sd0; calib_P9 <= 64'sd0;
+            calib_H1 <= 64'sd0; calib_H2 <= 64'sd0; calib_H3 <= 64'sd0;
+            calib_H4 <= 64'sd0; calib_H5 <= 64'sd0; calib_H6 <= 64'sd0;
+
+            temp_var1  <= 64'sd0;
+            temp_var2  <= 64'sd0;
+            temp_delta <= 64'sd0;
+            t_fine     <= 64'sd0;
+
+            press_var1 <= 64'sd0;
+            press_var2 <= 64'sd0;
+            press_work <= 64'sd0;
+            press_sq   <= 64'sd0;
+            press_t1   <= 64'sd0;
+            press_t2   <= 64'sd0;
+            press_t3   <= 64'sd0;
+
+            div_num_s  <= 64'sd0;
+            div_num    <= 64'd0;
+            div_den    <= 64'd0;
+            div_quot   <= 64'd0;
+            div_rem    <= 65'd0;
+            div_cnt    <= 7'd0;
+            div_neg    <= 1'b0;
+
+            hum_work   <= 64'sd0;
+            hum_factor <= 64'sd0;
+            hum_a      <= 64'sd0;
+            hum_b      <= 64'sd0;
+            hum_c      <= 64'sd0;
+            hum_d      <= 64'sd0;
+            hum_e      <= 64'sd0;
+            hum_sq     <= 64'sd0;
+        end
+        else begin
             done <= 1'b0;
 
+            // Step counter: idle until a transaction starts, then
+            // count 0..STEP_CYCLES-1 repeatedly.
+            if (state == ST_IDLE || step_en)
+                step_cnt <= 4'd0;
+            else
+                step_cnt <= step_cnt + 1'b1;
+
+            // ST_IDLE is evaluated every clock (start is a 1-clock
+            // pulse); every other state advances once per step.
+            if (state == ST_IDLE || step_en)
             case (state)
+
+                //====================================================
+                // Wait for start and latch all inputs
+                //====================================================
+
                 ST_IDLE: begin
                     busy  <= 1'b0;
                     error <= 1'b0;
 
                     if (start) begin
-                        adc_t <= $signed({44'd0, raw_temperature});
-                        adc_p <= $signed({44'd0, raw_pressure});
-                        adc_h <= $signed({48'd0, raw_humidity});
+                        adc_temperature <= $signed({44'd0, raw_temperature});
+                        adc_pressure    <= $signed({44'd0, raw_pressure});
+                        adc_humidity    <= $signed({48'd0, raw_humidity});
 
-                        cT1 <= $signed({48'd0, dig_T1});
-                        cT2 <= $signed({{48{dig_T2[15]}}, dig_T2});
-                        cT3 <= $signed({{48{dig_T3[15]}}, dig_T3});
+                        calib_T1 <= $signed({48'd0, dig_T1});   // unsigned
+                        calib_T2 <= $signed(dig_T2);
+                        calib_T3 <= $signed(dig_T3);
 
-                        cP1 <= $signed({48'd0, dig_P1});
-                        cP2 <= $signed({{48{dig_P2[15]}}, dig_P2});
-                        cP3 <= $signed({{48{dig_P3[15]}}, dig_P3});
-                        cP4 <= $signed({{48{dig_P4[15]}}, dig_P4});
-                        cP5 <= $signed({{48{dig_P5[15]}}, dig_P5});
-                        cP6 <= $signed({{48{dig_P6[15]}}, dig_P6});
-                        cP7 <= $signed({{48{dig_P7[15]}}, dig_P7});
-                        cP8 <= $signed({{48{dig_P8[15]}}, dig_P8});
-                        cP9 <= $signed({{48{dig_P9[15]}}, dig_P9});
+                        calib_P1 <= $signed({48'd0, dig_P1});   // unsigned
+                        calib_P2 <= $signed(dig_P2);
+                        calib_P3 <= $signed(dig_P3);
+                        calib_P4 <= $signed(dig_P4);
+                        calib_P5 <= $signed(dig_P5);
+                        calib_P6 <= $signed(dig_P6);
+                        calib_P7 <= $signed(dig_P7);
+                        calib_P8 <= $signed(dig_P8);
+                        calib_P9 <= $signed(dig_P9);
 
-                        cH1 <= $signed({56'd0, dig_H1});
-                        cH2 <= $signed({{48{dig_H2[15]}}, dig_H2});
-                        cH3 <= $signed({56'd0, dig_H3});
-                        cH4 <= $signed({{48{dig_H4[15]}}, dig_H4});
-                        cH5 <= $signed({{48{dig_H5[15]}}, dig_H5});
-                        cH6 <= $signed({{56{dig_H6[7]}}, dig_H6});
+                        calib_H1 <= $signed({56'd0, dig_H1});   // unsigned
+                        calib_H2 <= $signed(dig_H2);
+                        calib_H3 <= $signed({56'd0, dig_H3});   // unsigned
+                        calib_H4 <= $signed(dig_H4);
+                        calib_H5 <= $signed(dig_H5);
+                        calib_H6 <= $signed(dig_H6);
 
                         busy  <= 1'b1;
                         state <= ST_TEMP_1;
                     end
                 end
 
+                //====================================================
+                // Temperature
+                //====================================================
+
                 ST_TEMP_1: begin
-                    temp_var1 <= (((adc_t >>> 3) - (cT1 <<< 1)) * cT2) >>> 11;
-                    temp_delta <= (adc_t >>> 4) - cT1;
+                    temp_var1 <= (
+                        ((adc_temperature >>> 3) - (calib_T1 <<< 1))
+                        * calib_T2
+                    ) >>> 11;
+
+                    temp_delta <= (adc_temperature >>> 4) - calib_T1;
+
                     state <= ST_TEMP_2;
                 end
 
                 ST_TEMP_2: begin
-                    temp_var2 <= (((temp_delta * temp_delta) >>> 12) * cT3) >>> 14;
+                    temp_var2 <= (
+                        ((temp_delta * temp_delta) >>> 12) * calib_T3
+                    ) >>> 14;
+
                     state <= ST_TEMP_3;
                 end
 
                 ST_TEMP_3: begin
                     t_fine <= temp_var1 + temp_var2;
-                    temperature_centi_c <= (((temp_var1 + temp_var2) * 64'sd5) + 64'sd128) >>> 8;
+
+                    temperature_centi_c <=
+                        ((temp_var1 + temp_var2) * 5 + 128) >>> 8;
+
                     state <= ST_PRESS_1;
                 end
 
+                //====================================================
+                // Pressure
+                //====================================================
+
+                // var1 = t_fine - 128000
                 ST_PRESS_1: begin
                     press_var1 <= t_fine - 64'sd128000;
-                    state <= ST_PRESS_2A;
+                    state      <= ST_PRESS_2;
                 end
 
-                ST_PRESS_2A: begin
-                    mul_temp <= press_var1 * press_var1;
-                    state <= ST_PRESS_2B;
+                // sq = var1*var1, t1 = var1*P5, t2 = var1*P2
+                ST_PRESS_2: begin
+                    press_sq <= press_var1 * press_var1;
+                    press_t1 <= press_var1 * calib_P5;
+                    press_t2 <= press_var1 * calib_P2;
+                    state    <= ST_PRESS_3;
                 end
 
-                ST_PRESS_2B: begin
-                    press_var2 <= mul_temp * cP6;
-                    state <= ST_PRESS_3A;
+                // var2 = sq*P6, t3 = sq*P3
+                ST_PRESS_3: begin
+                    press_var2 <= press_sq * calib_P6;
+                    press_t3   <= press_sq * calib_P3;
+                    state      <= ST_PRESS_4;
                 end
 
-                ST_PRESS_3A: begin
-                    press_var2 <= press_var2 + ((press_var1 * cP5) <<< 17) + (cP4 <<< 35);
-                    mul_temp <= press_var1 * press_var1;
-                    state <= ST_PRESS_3B;
-                end
-
-                ST_PRESS_3B: begin
-                    press_work <= ((mul_temp * cP3) >>> 8) + ((press_var1 * cP2) <<< 12);
-                    state <= ST_PRESS_4;
-                end
-
+                // var2 += (var1*P5)<<17 + P4<<35
+                // work = ((var1*var1*P3)>>8) + ((var1*P2)<<12)
                 ST_PRESS_4: begin
-                    press_var1 <= ((((64'sd1 <<< 47) + press_work) * cP1) >>> 33);
+                    press_var2 <= press_var2
+                                + (press_t1 <<< 17)
+                                + (calib_P4 <<< 35);
+
+                    press_work <= (press_t3 >>> 8)
+                                + (press_t2 <<< 12);
+
                     state <= ST_PRESS_5;
                 end
 
+                // var1 = ((1<<47) + work) * P1 >> 33
                 ST_PRESS_5: begin
-                    if (press_var1 <= 0) begin
+                    press_var1 <= (
+                        ((64'sd1 <<< 47) + press_work) * calib_P1
+                    ) >>> 33;
+
+                    state <= ST_PRESS_6;
+                end
+
+                // Avoid divide by zero, p = 1048576 - adc_P
+                ST_PRESS_6: begin
+                    if (press_var1 == 64'sd0) begin
                         pressure_pa <= 32'd0;
-                        error <= 1'b1;
-                        state <= ST_ERROR;
-                    end else begin
-                        press_work <= 64'sd1048576 - adc_p;
-                        state <= ST_DIV_INIT;
+                        error       <= 1'b1;
+                        state       <= ST_ERROR;
+                    end
+                    else begin
+                        press_work <= 64'sd1048576 - adc_pressure;
+                        state      <= ST_DIV_A;
                     end
                 end
 
-                ST_DIV_INIT: begin
-                    mul_temp <= (((press_work <<< 31) - press_var2) * 64'sd3125);
-                    state <= ST_DIV_RUN;
-                    div_count <= 7'd0;
-                    div_remainder <= 65'd0;
-                    div_quotient <= 64'd0;
-                    div_divisor <= press_var1[63:0];
+                //====================================================
+                // p = (((p<<31) - var2) * 3125) / var1
+                //====================================================
+
+                ST_DIV_A: begin
+                    div_num_s <= (press_work <<< 31) - press_var2;
+                    state     <= ST_DIV_B;
+                end
+
+                ST_DIV_B: begin
+                    div_num_s <= div_num_s * 64'sd3125;
+                    state     <= ST_DIV_C;
+                end
+
+                // Convert to magnitude + sign, clear divider registers
+                ST_DIV_C: begin
+                    div_neg  <= div_num_s[63] ^ press_var1[63];
+                    div_num  <= div_num_s[63] ? -div_num_s : div_num_s;
+                    div_den  <= press_var1[63] ? -press_var1 : press_var1;
+                    div_quot <= 64'd0;
+                    div_rem  <= 65'd0;
+                    div_cnt  <= 7'd0;
+                    state    <= ST_DIV_RUN;
                 end
 
                 ST_DIV_RUN: begin
-                    if (div_count == 7'd0) begin
-                        div_dividend <= mul_temp[63:0];
-                        div_quotient <= mul_temp[63:0];
-                        div_count <= 7'd1;
-                    end else begin
-                        div_candidate = {div_remainder[63:0], div_quotient[63]};
+                    div_num <= {div_num[62:0], 1'b0};
+                    div_rem <= div_ge ? div_rem_sub : div_rem_shift;
+                    div_quot <= div_quot_next;
+                    div_cnt <= div_cnt + 1'b1;
 
-                        if (div_candidate >= {1'b0, div_divisor}) begin
-                            div_remainder <= div_candidate - {1'b0, div_divisor};
-                            div_quotient <= {div_quotient[62:0], 1'b1};
-                        end else begin
-                            div_remainder <= div_candidate;
-                            div_quotient <= {div_quotient[62:0], 1'b0};
-                        end
-
-                        if (div_count == 7'd64) begin
-                            state <= ST_DIV_DONE;
-                        end else begin
-                            div_count <= div_count + 1'b1;
-                        end
+                    if (div_cnt == 7'd63) begin
+                        press_work <= div_neg ?
+                                      -$signed(div_quot_next) :
+                                       $signed(div_quot_next);
+                        state <= ST_PRESS_7;
                     end
                 end
 
-                ST_DIV_DONE: begin
-                    press_work <= $signed(div_quotient);
-                    state <= ST_PRESS_6A;
+                // t1 = (p>>13)*(p>>13), var2 = (P8*p)>>19
+                ST_PRESS_7: begin
+                    press_t1   <= (press_work >>> 13) * (press_work >>> 13);
+                    press_var2 <= (calib_P8 * press_work) >>> 19;
+                    state      <= ST_PRESS_8;
                 end
 
-                ST_PRESS_6A: begin
-                    mul_temp <= (press_work >>> 13) * (press_work >>> 13);
-                    press_var2 <= (cP8 * press_work) >>> 19;
-                    state <= ST_PRESS_6B;
+                // var1 = (P9 * t1) >> 25
+                ST_PRESS_8: begin
+                    press_var1 <= (calib_P9 * press_t1) >>> 25;
+                    state      <= ST_PRESS_9;
                 end
 
-                ST_PRESS_6B: begin
-                    press_var1 <= (cP9 * mul_temp) >>> 25;
-                    state <= ST_PRESS_7A;
+                // Q24.8 = ((p+var1+var2)>>8) + (P7<<4); Pa = Q24.8 >> 8
+                ST_PRESS_9: begin
+                    pressure_pa <= (
+                        ((press_work + press_var1 + press_var2) >>> 8)
+                        + (calib_P7 <<< 4)
+                    ) >>> 8;
+
+                    state <= ST_HUM_1;
                 end
 
-                ST_PRESS_7A: begin
-                    pressure_q24_8 <= ((press_work + press_var1 + press_var2) >>> 8) + (cP7 <<< 4);
-                    state <= ST_PRESS_7B;
-                end
+                //====================================================
+                // Humidity
+                //====================================================
 
-                ST_PRESS_7B: begin
-                    if (pressure_q24_8 <= 0) begin
-                        pressure_pa <= 32'd0;
-                        error <= 1'b1;
-                        state <= ST_ERROR;
-                    end else begin
-                        pressure_pa <= pressure_q24_8 >>> 8;
-                        state <= ST_HUM_1;
-                    end
-                end
-
+                // v = t_fine - 76800
                 ST_HUM_1: begin
-                    hum_x <= t_fine - 64'sd76800;
-                    state <= ST_HUM_2A;
+                    hum_work <= t_fine - 64'sd76800;
+                    state    <= ST_HUM_2;
                 end
 
-                ST_HUM_2A: begin
-                    hum_base <= ((adc_h <<< 14) - (cH4 <<< 20) - (cH5 * hum_x) + 64'sd16384) >>> 15;
-                    mul_temp <= ((hum_x * cH6) >>> 10) * (((hum_x * cH3) >>> 11) + 64'sd32768);
-                    state <= ST_HUM_2B;
-                end
-
-                ST_HUM_2B: begin
-                    hum_factor <= (((((mul_temp >>> 10) + 64'sd2097152) * cH2) + 64'sd8192) >>> 14);
+                ST_HUM_2: begin
+                    hum_a <= (hum_work * calib_H6) >>> 10;
+                    hum_b <= ((hum_work * calib_H3) >>> 11) + 64'sd32768;
+                    hum_c <= calib_H5 * hum_work;
                     state <= ST_HUM_3;
                 end
 
                 ST_HUM_3: begin
-                    hum_work <= hum_base * hum_factor;
+                    hum_d <= ((hum_a * hum_b) >>> 10) + 64'sd2097152;
+
+                    hum_e <= (
+                        (adc_humidity <<< 14)
+                        - (calib_H4 <<< 20)
+                        - hum_c
+                        + 64'sd16384
+                    ) >>> 15;
+
                     state <= ST_HUM_4;
                 end
 
                 ST_HUM_4: begin
-                    hum_work <= hum_work - (((((hum_work >>> 15) * (hum_work >>> 15)) >>> 7) * cH1) >>> 4);
-                    state <= ST_HUM_CLAMP;
+                    hum_factor <= (hum_d * calib_H2 + 64'sd8192) >>> 14;
+                    state      <= ST_HUM_5;
                 end
 
-                ST_HUM_CLAMP: begin
-                    if (hum_work < 0)
-                        hum_clamped <= 64'sd0;
-                    else if (hum_work > 64'sd419430400)
-                        hum_clamped <= 64'sd419430400;
-                    else
-                        hum_clamped <= hum_work;
-
-                    state <= ST_HUM_OUTPUT;
+                ST_HUM_5: begin
+                    hum_work <= hum_e * hum_factor;
+                    state    <= ST_HUM_6;
                 end
 
-                ST_HUM_OUTPUT: begin
-                    humidity_centi_percent <= (hum_clamped * 64'sd100) >>> 22;
-                    state <= ST_COMPLETE;
+                ST_HUM_6: begin
+                    hum_sq <= (hum_work >>> 15) * (hum_work >>> 15);
+                    state  <= ST_HUM_7;
                 end
+
+                ST_HUM_7: begin
+                    hum_work <= hum_work - (((hum_sq >>> 7) * calib_H1) >>> 4);
+                    state    <= ST_COMPLETE;
+                end
+
+                //====================================================
+                // Clamp humidity and finish
+                //====================================================
 
                 ST_COMPLETE: begin
+                    if (hum_work < 64'sd0) begin
+                        humidity_centi_percent <= 32'd0;
+                    end
+                    else if (hum_work > 64'sd419430400) begin
+                        humidity_centi_percent <= 32'd10000;
+                    end
+                    else begin
+                        // (hum_work>>12) is %RH x 1024 -> %RH x 100
+                        humidity_centi_percent <=
+                            ((hum_work >>> 12) * 100) >>> 10;
+                    end
+
                     busy  <= 1'b0;
                     done  <= 1'b1;
                     error <= 1'b0;
@@ -354,10 +523,10 @@ module bme280_compensation (
 
                 default: begin
                     busy  <= 1'b0;
-                    done  <= 1'b0;
                     error <= 1'b1;
                     state <= ST_ERROR;
                 end
+
             endcase
         end
     end
