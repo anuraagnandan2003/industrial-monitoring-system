@@ -1,0 +1,149 @@
+# BME280 Sensor Readout on PYNQ-Z2 (Verilog + Vivado ILA)
+
+Reads temperature, pressure and humidity from a Bosch BME280 using a Verilog
+controller on the PYNQ-Z2, and verifies the results on hardware with a Vivado
+Integrated Logic Analyzer (ILA).
+
+## 1. Overview
+
+| Item | Detail |
+|---|---|
+| Board | PYNQ-Z2 (Zynq-7000) |
+| Sensor | Bosch BME280 (temperature, pressure, humidity) |
+| Interface | SPI via Raspberry Pi header (I2C variant also available) |
+| Language | Verilog |
+| Tools | Vivado (synthesis, implementation, Hardware Manager / ILA) |
+| Debug | ILA probing `temp_centi`, `pressure_pa`, `humidity_centi`, `ila_other` |
+
+## 2. Hardware connections (SPI, Raspberry Pi header SPI0)
+
+| Signal | PYNQ-Z2 pin | RPi header pin |
+|---|---|---|
+| MOSI | V8 | 19 |
+| MISO | V10 | 21 |
+| SCLK | W10 | 23 |
+| CS | F19 | 24 |
+
+Power the BME280 breakout from 3.3 V and GND. Confirm the breakout is in SPI
+mode (CSB pulled to the CS line).
+
+## 3. Design architecture
+
+```
+ BME280 <--SPI--> spi_master ---> bme280_controller ---> compensation ---> outputs
+                                        |                                   |
+                                  FSM: id / config /                  temp_centi
+                                  calib / burst read                  pressure_pa
+                                                                      humidity_centi
+                                                                          |
+                                                                         ILA
+```
+
+- **SPI master**: generates SCLK/CS/MOSI, captures MISO.
+- **Controller FSM**: runs the read sequence below.
+- **Compensation**: applies Bosch integer formulas to raw ADC values.
+- **Top module**: wires everything and instantiates the ILA.
+
+## 4. Process (step by step)
+
+### Step 1: Verify communication (chip ID)
+Read register `0xD0`. A BME280 returns `0x60`. This confirms wiring, clock
+polarity and the SPI master are correct.
+
+### Step 2: Configure the sensor
+| Register | Address | Purpose |
+|---|---|---|
+| `ctrl_hum` | `0xF2` | Humidity oversampling (write **before** `ctrl_meas`) |
+| `ctrl_meas` | `0xF4` | Temp/pressure oversampling and mode (normal or forced) |
+| `config` | `0xF5` | Standby time and IIR filter |
+
+### Step 3: Read calibration data (once at startup)
+- `0x88` to `0xA1`: temperature and pressure coefficients (`dig_T1..T3`, `dig_P1..P9`, `dig_H1`)
+- `0xE1` to `0xE7`: humidity coefficients (`dig_H2..H6`)
+
+### Step 4: Burst-read raw measurements
+Read `0xF7` to `0xFE` (8 bytes) in one transaction:
+- pressure: 20-bit (`0xF7..0xF9`)
+- temperature: 20-bit (`0xFA..0xFC`)
+- humidity: 16-bit (`0xFD..0xFE`)
+
+### Step 5: Compensate
+Use the integer algorithms from the Bosch BME280 datasheet:
+
+| Output | Datasheet format | Scaling used here |
+|---|---|---|
+| Temperature | int32, 0.01 °C | `temp_centi` = value in hundredths of °C |
+| Pressure | uint32, Pa | `pressure_pa` = value in Pa |
+| Humidity | uint32, Q22.10 (1/1024 %RH) | `humidity_centi = (hum_q22_10 * 100) >> 10` (hundredths of %RH) |
+
+`temp_centi` is signed. Compute the `t_fine` term first; pressure and
+humidity both depend on it.
+
+### Step 6: Expose results and probe with ILA
+Output registers are 32 bits wide and connected to the ILA probes:
+`temp_centi[31:0]`, `pressure_pa[31:0]`, `humidity_centi[31:0]`, plus
+`ila_other[143:0]` for the remaining debug signals.
+
+## 5. Reading the values in Vivado (hex to physical units)
+
+1. Program the FPGA and open **Hardware Manager**, then the ILA waveform window.
+2. Run the trigger (Run Trigger / Immediate) and wait for status **Idle**.
+3. Right-click each signal, then **Radix**, then **Unsigned Decimal**
+   (use **Signed Decimal** for `temp_centi`).
+4. Apply the scale factors:
+
+| Signal | Conversion | Unit |
+|---|---|---|
+| `temp_centi` | value / 100 | °C |
+| `pressure_pa` | value / 100 | hPa (or / 1000 for kPa) |
+| `humidity_centi` | value / 100 | %RH |
+
+### Captured result
+
+| Signal | Hex | Decimal | Physical value |
+|---|---|---|---|
+| `temp_centi` | `0x000009A4` | 2468 | 24.68 °C |
+| `pressure_pa` | `0x0001631F` | 90911 | 909.11 hPa |
+| `humidity_centi` | `0x000019F6` | 6646 | 66.46 %RH |
+
+![ILA waveform](docs/ila_capture.png)
+
+> Pressure of about 909 hPa is only correct at roughly 900 m elevation.
+> At sea level expect about 1013 hPa; otherwise re-check the pressure
+> compensation.
+
+## 6. Optional: readable output without the ILA
+
+Read the registers from PYNQ Python (e.g. through an AXI GPIO) and convert:
+
+```python
+temp_c    = temp_centi / 100
+press_hpa = pressure_pa / 100
+hum_pct   = humidity_centi / 100
+print(f"{temp_c:.2f} °C, {press_hpa:.2f} hPa, {hum_pct:.2f} %RH")
+```
+
+## 7. Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Chip ID reads `0xFF`/`0x00` | Wiring, CS polarity, SPI mode (CPOL/CPHA), missing pull-up on CSB |
+| Humidity far too low (about 6 %) | Q22.10 value not converted to hundredths |
+| Temperature jumps or is nonsense | Calibration bytes read wrongly or signed values not sign-extended |
+| Pressure off by a large factor | Wrong unit scaling or `t_fine` not computed first |
+| ILA never triggers | ILA clock not running, or trigger condition never met (use Immediate) |
+
+## 8. Repository layout
+
+```
+/src        Verilog sources (SPI master, controller, compensation, top)
+/tb         Testbenches
+/constraints  PYNQ-Z2 XDC pin constraints
+/docs       Screenshots (ILA capture)
+```
+
+## 9. References
+
+- Bosch BME280 datasheet (register map, compensation formulas)
+- PYNQ-Z2 reference manual
+- Xilinx ILA documentation (PG172)
